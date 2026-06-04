@@ -282,7 +282,6 @@ int openmc_next_batch(int* status)
       } else {
         transport_event_based();
       }
-      transport_event_based();
     } else {
       if (settings::use_shared_secondary_bank) {
         transport_history_based_shared_secondary();
@@ -906,18 +905,20 @@ void transport_history_based_single_particle(Particle& p)
 void transport_delta_history_based_single_particle(Particle& p)
 {
   p.delta_tracking() = true;
-  p.event_calculate_xs();
+
   while (p.alive()) {
     p.event_delta_advance();
 
     if (p.alive()) {
+      // Electrons and positrons collide in-place, no need to rejection sample.
       if (p.type() == ParticleType::electron() || p.type() == ParticleType::positron()) {
-        // Electrons and positrons collide in-place, no need to rejection sample.
         p.event_collide();
-      } else {
-        // Rejection sample the total to majorant ratio for photons and neutrons.
+      }
+
+      if (p.collision_distance() < p.boundary().distance()) {
+        // Collided before hitting an external boundary. Rejection sample the majorant.
         p.event_calculate_xs();
-        if (p.macro_xs().total / p.majorant() > 1.0) {
+        if (p.alive() && (p.macro_xs().total / p.majorant() > 1.0)) {
           p.mark_as_lost(
             fmt::format("Ratio of the total cross section ({}) to the majorant "
                         "cross section ({}) for particle {} ({}) with energy {} is "
@@ -925,15 +926,17 @@ void transport_delta_history_based_single_particle(Particle& p)
                         p.macro_xs().total, p.majorant(), p.id(), p.type().str(), p.E()));
           break;
         }
-        if (prn(p.current_seed()) < (p.macro_xs().total / p.majorant())) {
+        if (p.alive() && (prn(p.current_seed()) < (p.macro_xs().total / p.majorant()))) {
           p.event_collide();
         }
+      } else {
+        // Crossed an external boundary before colliding.
+        p.event_cross_surface();
       }
     }
 
     p.event_check_limit_and_revive();
   }
-
   p.event_death();
 }
 
@@ -1104,8 +1107,13 @@ void transport_event_based()
       std::min(remaining_work, settings::max_particles_in_flight);
 
     // Initialize all particle histories for this subiteration
-    process_init_events(n_particles, source_offset);
-    process_transport_events();
+    if (settings::delta_tracking) {
+      process_delta_init_events(n_particles, source_offset);
+      process_delta_transport_events();
+    } else {
+      process_init_events(n_particles, source_offset);
+      process_transport_events();
+    }
     process_death_events(n_particles);
 
     // Adjust remaining work and source offset variables
@@ -1139,8 +1147,13 @@ void transport_event_based_shared_secondary()
     int64_t n_particles =
       std::min(remaining_work, settings::max_particles_in_flight);
 
-    process_init_events(n_particles, source_offset);
-    process_transport_events();
+    if (settings::delta_tracking) {
+      process_delta_init_events(n_particles, source_offset);
+      process_delta_transport_events();
+    } else {
+      process_init_events(n_particles, source_offset);
+      process_transport_events();
+    }
     process_death_events(n_particles);
 
     // Collect secondaries from all particle buffers into shared bank
@@ -1208,9 +1221,15 @@ void transport_event_based_shared_secondary()
       int64_t n_particles =
         std::min(sec_remaining, settings::max_particles_in_flight);
 
-      process_init_secondary_events(
-        n_particles, sec_offset, simulation::shared_secondary_bank_read);
-      process_transport_events();
+      if (settings::delta_tracking) {
+        process_delta_init_secondary_events(
+          n_particles, sec_offset, simulation::shared_secondary_bank_read);
+        process_delta_transport_events();
+      } else {
+        process_init_secondary_events(
+          n_particles, sec_offset, simulation::shared_secondary_bank_read);
+        process_transport_events();
+      }
       process_death_events(n_particles);
 
       // Collect secondaries from all particle buffers into shared bank

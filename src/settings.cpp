@@ -31,11 +31,13 @@
 #include "openmc/reaction.h"
 #include "openmc/simulation.h"
 #include "openmc/source.h"
+#include "openmc/sqrtt_e.h"
 #include "openmc/string_utils.h"
 #include "openmc/tallies/trigger.h"
 #include "openmc/volume_calc.h"
 #include "openmc/weight_windows.h"
 #include "openmc/xml_interface.h"
+
 
 namespace openmc {
 
@@ -103,7 +105,7 @@ std::string weight_windows_file;
 std::string properties_file;
 
 int32_t n_inactive {0};
-int32_t max_lost_particles {10};
+int32_t max_lost_particles {10}; 
 double rel_max_lost_particles {1.0e-6};
 int32_t max_write_lost_particles {-1};
 int32_t gen_per_batch {1};
@@ -1231,14 +1233,71 @@ void read_settings_xml(pugi::xml_node root)
     event_based = get_node_value_bool(root, "event_based");
   }
 
+  // sqrtT_E continuous-temperature majorant configuration.
+   // Only relevant when delta tracking is active; provides a per-nuclide
+   // majorant XS via WMP + precomputed (a,b) coefficients loaded from HDF5.
+   if (check_for_node(root, "sqrtt_e")) {
+     xml_node node_sqrtt_e = root.child("sqrtt_e");
+
+     // Presence of <sqrtt_e> without an explicit <enable> defaults to on.
+     if (check_for_node(node_sqrtt_e, "enable")) {
+       sqrtt_e_config::enabled =
+         get_node_value_bool(node_sqrtt_e, "enable");
+     } else {
+       sqrtt_e_config::enabled = true;
+     }
+
+     if (check_for_node(node_sqrtt_e, "library_path")) {
+       sqrtt_e_config::library_path =
+         get_node_value(node_sqrtt_e, "library_path");
+     }
+
+     if (check_for_node(node_sqrtt_e, "T_min")) {
+       sqrtt_e_config::T_min =
+         std::stod(get_node_value(node_sqrtt_e, "T_min"));
+     }
+
+     if (check_for_node(node_sqrtt_e, "T_max")) {
+       sqrtt_e_config::T_max =
+         std::stod(get_node_value(node_sqrtt_e, "T_max"));
+     }
+
+     if (check_for_node(node_sqrtt_e, "safety_factor")) {
+       sqrtt_e_config::safety_factor_sqrtte =
+         std::stod(get_node_value(node_sqrtt_e, "safety_factor"));
+     }
+
+     // Validation
+     if (sqrtt_e_config::enabled) {
+       if (sqrtt_e_config::T_min <= 0.0) {
+         fatal_error("sqrtt_e T_min must be strictly positive.");
+       }
+       if (sqrtt_e_config::T_max < sqrtt_e_config::T_min) {
+         fatal_error("sqrtt_e T_max must be >= T_min.");
+       }
+       if (sqrtt_e_config::safety_factor_sqrtte < 0.0) {
+         fatal_error("sqrtt_e safety_factor must be non-negative.");
+       }
+     }
+   }
+ 
+
   // Check whether or not to use delta tracking
   if (check_for_node(root, "delta_tracking")) {
     delta_tracking = get_node_value_bool(root, "delta_tracking");
 
-    if (temperature_multipole && delta_tracking) {
-      fatal_error("Delta tracking cannot be used with a windowed multipole temperature treatment.");
+    if (temperature_multipole && delta_tracking && !sqrtt_e_config::enabled) {
+        fatal_error(
+          "Delta tracking with <temperature_multipole>true</temperature_multipole> "
+          "requires <sqrtt_e><enable>true</enable></sqrtt_e>. "
+          "Either disable temperature_multipole (for legacy delta tracking with "
+          "ACE-table majorant) or enable sqrtT_E (for WMP transport + sqrtT_E "
+          "majorant).");
     }
   }
+
+  
+ 
 
   // Check whether material cell offsets should be generated
   if (check_for_node(root, "material_cell_offsets")) {

@@ -12,6 +12,7 @@
 #include "openmc/search.h"
 #include "openmc/settings.h"
 #include "openmc/simulation.h"
+#include "openmc/sqrtt_e.h"
 #include "openmc/string_utils.h"
 #include "openmc/thermal.h"
 
@@ -1141,7 +1142,7 @@ extern "C" int openmc_load_nuclide(const char* name, const double* temps, int n)
 
     // Read multipole file into the appropriate entry on the nuclides array
     int i_nuclide = data::nuclide_map.at(name);
-    if (settings::temperature_multipole)
+    if (settings::temperature_multipole || sqrtt_e_config::enabled)
       read_multipole_data(i_nuclide);
 
     // Read elemental data, if necessary

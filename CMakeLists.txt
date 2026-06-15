@@ -425,6 +425,7 @@ list(APPEND libopenmc_SOURCES
   src/settings.cpp
   src/simulation.cpp
   src/source.cpp
+  src/sqrtt_e.cpp
   src/state_point.cpp
   src/string_utils.cpp
   src/summary.cpp

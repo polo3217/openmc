@@ -967,6 +967,12 @@ void Particle::write_restart() const
     write_dataset(file_id, "id", id());
     write_dataset(file_id, "type", type().pdg_number());
 
+    double sig_t = macro_xs().total;
+    double sig_m = majorant();
+    write_dataset(file_id, "sigma_total",    sig_t);
+    write_dataset(file_id, "sigma_majorant", sig_m);
+    write_dataset(file_id, "ratio",          (sig_m > 0.0) ? sig_t / sig_m : 0.0);
+
     // Get source site data for the particle that got lost
     int64_t i = current_work();
     SourceSite site;

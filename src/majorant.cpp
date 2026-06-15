@@ -11,6 +11,7 @@
 #include "openmc/search.h"
 #include "openmc/simulation.h"
 #include "openmc/settings.h"
+#include "openmc/sqrtt_e.h"
 #include "openmc/thermal.h"
 #include "openmc/universe.h"
 
@@ -264,6 +265,36 @@ void NeutronMajorant::fill_material_maj_xs(const Material & mat, double max_dens
 
 double NeutronMajorant::calculate_max_smooth_xs(double energy, const Nuclide & nuc) const
 {
+  // ------------------------------------------------------------------
+  // sqrtT_E fast path: continuous-temperature majorant from WMP data.
+  // Returns true and fills xs_sqrtt_e when applicable; otherwise we
+  // fall through to the legacy discrete-T scan below.
+  //
+  // Fall-through cases (handled inside evaluate_sqrtt_e_nuclide):
+  //   - sqrtt_e_config::enabled is false (default)
+  //   - nuclide has no WMP data
+  //   - energy is outside [wmp.E_min_, wmp.E_max_]
+  //   - no coefficient table loaded for this nuclide
+  //
+  // S(α,β) energies never reach this function — they are dispatched
+  // to calculate_max_sab_tot_xs() by fill_material_maj_xs().
+  // ------------------------------------------------------------------
+  {
+    double xs_sqrtt_e;
+    if (evaluate_sqrtt_e_nuclide(
+          nuc, energy,
+          sqrtt_e_config::T_min,
+          sqrtt_e_config::T_max,
+          sqrtt_e_config::safety_factor_sqrtte,
+          xs_sqrtt_e)) {
+      return xs_sqrtt_e;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Legacy method (unchanged): discrete max over the nuclide's already
+  // loaded temperature grid.
+  // ------------------------------------------------------------------
   double max_smooth_tot_xs = 0.0;
   for (int i_temp = 0; i_temp < nuc.kTs_.size(); ++i_temp) {
     const auto & nuc_grid = nuc.grid_[i_temp];
@@ -272,7 +303,6 @@ double NeutronMajorant::calculate_max_smooth_xs(double energy, const Nuclide & n
     double xs = interpolate_lin_1D(nuc_grid.energy[i_grid], nuc_grid.energy[i_grid + 1], total[i_grid], total[i_grid + 1], energy);
     max_smooth_tot_xs = std::max(max_smooth_tot_xs, xs);
   }
-
   return max_smooth_tot_xs;
 }
 
@@ -559,7 +589,15 @@ int PhotonMajorant::get_i_grid(double log_energy, const tensor::Tensor<double> &
 //! Create/load a majorant cross section for photons or neutrons. Errors if they
 //  exist already.
 void create_majorants()
+
 {
+  // Load sqrtT_E coefficient tables only if the feature is enabled.
+  // Flip openmc::sqrtt_e_config::enabled = true before calling this
+  // to activate the sqrtT_E path.
+  if (sqrtt_e_config::enabled) {
+    load_sqrtt_e_tables(sqrtt_e_config::library_path);
+  }
+
   write_message("Creating a neutron majorant cross section");
   data::n_majorant = std::make_unique<NeutronMajorant>(model::root_universe);
   data::n_majorant->compute_unionized_grid();
@@ -573,7 +611,20 @@ void create_majorants()
     data::p_majorant->compute_majorant();
     data::p_majorant->write_ascii("photon_majorant.txt");
   }
-}
+
+  if (sqrtt_e_config::enabled) {
+    write_message(fmt::format(
+  "sqrtT_E stats: success={}  pole_evals={}  "
+  "fallback[disabled={} no_wmp={} out_of_range={} no_table={}]",
+  stats::n_sqrtt_e_success.load(),
+  stats::n_pole_evaluations.load(),
+  stats::n_fb_disabled.load(),
+  stats::n_fb_no_wmp.load(),
+  stats::n_fb_out_of_range.load(),
+  stats::n_fb_no_table.load()), 5);
+  }
+
+ }
 
 //! Reset the photon and neutron majorant cross sections.
 void reset_majorants()

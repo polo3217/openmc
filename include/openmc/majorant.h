@@ -10,6 +10,7 @@
 #include "openmc/nuclide.h"
 #include "openmc/photon.h"
 
+
 namespace openmc {
 
 class NeutronMajorant;
@@ -108,6 +109,7 @@ public:
 
   NeutronMajorant(int i_universe);
   NeutronMajorant(const std::string & majorant_file);
+  
 
   //----------------------------------------------------------------------------
   // Public Methods
@@ -141,6 +143,7 @@ protected:
 private:
   //----------------------------------------------------------------------------
   // Private Methods
+  bool reconr_active_;
 
   //! \brief Compute the maximum smooth microscopic total cross section in units of [barn].
   //
@@ -168,6 +171,36 @@ private:
   //! \param[in] energy The energy to evaluate the cross section at in [eV]
   //! \param[in] grid The energy grid to search for an energy grid index
   int get_i_grid(double energy, const Nuclide::EnergyGrid & grid) const;
+
+  // ==========================================================================
+  // [RECONR CHANGE] New: per-nuclide RECONR reconstruction declarations.
+  // Definitions live in the new translation unit majorant_reconr.cpp.
+  // ==========================================================================
+
+  //! \brief Build a RECONR-style reconstructed energy grid for a single
+  //         nuclide over the resolved (between-thermal-and-URR) region.
+  //
+  //  This ports the two-pass (err_max coarse / err_lim fine) bisection
+  //  reconstruction from the prototype reconr algorithm. The cross section
+  //  evaluator is calculate_max_smooth_xs(), which already majorizes over the
+  //  nuclide's temperature grid (WMP/sqrtT_E fast path with ACE fallback), so
+  //  this is the direct C++ analog of calculate_nuclide_majorant_xs().
+  //
+  //! \param[in] nuc  The nuclide to reconstruct (must have multipole_ data)
+  //! \param[in] E_lo Lower energy bound of the resolved region in [eV]
+  //! \param[in] E_hi Upper energy bound of the resolved region in [eV]
+  //! \return A sorted vector of reconstructed energy grid points in [eV]
+  std::vector<double> reconstruct_nuclide_smooth_grid(
+    const Nuclide & nuc, double E_lo, double E_hi) const;
+
+  //! \brief RECONR midpoint with the prototype's 7/9 significant-digit
+  //         truncation logic.
+  //
+  //! \param[in]  e_last The left energy point in [eV]
+  //! \param[in]  e_next The right energy point in [eV]
+  //! \param[out] e_half The (truncated) midpoint in [eV]
+  //! \return true if the interval can no longer be refined (converged)
+  bool reconr_truncate_midpoint(double e_last, double e_next, double & e_half) const;
 
   //----------------------------------------------------------------------------
   // Private data members

@@ -284,6 +284,17 @@ class Settings:
                    separate file
         :write: bool indicating whether or not to write the source
         :mcpl: bool indicating whether to write the source as an MCPL file
+
+    sqrtt_e : dict
+        Settings for the sqrtT_E continuous-temperature majorant used with
+        delta tracking. Accepted keys are 'enable' (bool), 'library_path'
+        (str), 'T_min' (float), 'T_max' (float), 'safety_factor' (float),
+        'reconr_err_max' (float), 'reconr_err_lim' (float), and
+        'reconr_err_int' (float). When 'enable' is True the majorant is built
+        from windowed-multipole data plus precomputed coefficients, and the
+        resolved-resonance grid is reconstructed with the RECONR-style scheme
+        controlled by the three ``reconr_*`` tolerances.
+
     statepoint : dict
         Options for writing state points. Acceptable keys are:
 
@@ -474,6 +485,8 @@ class Settings:
         self._ufs_mesh = None
 
         self._resonance_scattering = {}
+        self._sqrtt_e = {}
+
         self._volume_calculations = cv.CheckedList(
             VolumeCalculation, 'volume calculations')
 
@@ -1199,6 +1212,36 @@ class Settings:
         self._resonance_scattering = res
 
     @property
+    def sqrtt_e(self) -> dict:
+        return self._sqrtt_e
+
+    @sqrtt_e.setter
+    def sqrtt_e(self, value: dict):
+        cv.check_type('sqrtt_e settings', value, Mapping)
+        keys = ('enable', 'library_path', 'T_min', 'T_max', 'safety_factor',
+                'reconr_err_max', 'reconr_err_lim', 'reconr_err_int')
+        for key, val in value.items():
+            cv.check_value('sqrtt_e dictionary key', key, keys)
+            if key == 'enable':
+                cv.check_type('sqrtt_e enable', val, bool)
+            elif key == 'library_path':
+                cv.check_type('sqrtt_e library_path', val, str)
+            elif key in ('T_min', 'T_max'):
+                name = f'sqrtt_e {key}'
+                cv.check_type(name, val, Real)
+                cv.check_greater_than(name, val, 0)
+            elif key == 'safety_factor':
+                cv.check_type('sqrtt_e safety_factor', val, Real)
+                cv.check_greater_than('sqrtt_e safety_factor', val, 0,
+                                      equality=True)
+            elif key in ('reconr_err_max', 'reconr_err_lim', 'reconr_err_int'):
+                name = f'sqrtt_e {key}'
+                cv.check_type(name, val, Real)
+                cv.check_greater_than(name, val, 0, equality=True)
+        self._sqrtt_e = value
+    
+
+    @property
     def volume_calculations(self) -> list[VolumeCalculation]:
         return self._volume_calculations
 
@@ -1248,6 +1291,8 @@ class Settings:
     def delta_tracking(self, value):
         cv.check_type('delta_tracking', value, bool)
         self._delta_tracking = value
+
+
 
     @property
     def material_cell_offsets(self) -> bool:
@@ -1885,6 +1930,22 @@ class Settings:
                 subelem = ET.SubElement(elem, 'nuclides')
                 subelem.text = ' '.join(res['nuclides'])
 
+    def _create_sqrtt_e_subelement(self, root):
+        sqrtt_e = self.sqrtt_e
+        if sqrtt_e:
+            elem = ET.SubElement(root, 'sqrtt_e')
+            if 'enable' in sqrtt_e:
+                subelem = ET.SubElement(elem, 'enable')
+                subelem.text = str(sqrtt_e['enable']).lower()
+            if 'library_path' in sqrtt_e:
+                subelem = ET.SubElement(elem, 'library_path')
+                subelem.text = str(sqrtt_e['library_path'])
+            for key in ('T_min', 'T_max', 'safety_factor',
+                        'reconr_err_max', 'reconr_err_lim', 'reconr_err_int'):
+                if key in sqrtt_e:
+                    subelem = ET.SubElement(elem, key)
+                    subelem.text = str(sqrtt_e[key])
+
     def _create_create_fission_neutrons_subelement(self, root):
         if self._create_fission_neutrons is not None:
             elem = ET.SubElement(root, "create_fission_neutrons")
@@ -2407,6 +2468,21 @@ class Settings:
                         value = float(value)
                     self.resonance_scattering[key] = value
 
+    def _sqrtt_e_from_xml_element(self, root):
+        elem = root.find('sqrtt_e')
+        if elem is not None:
+            keys = ('enable', 'library_path', 'T_min', 'T_max',
+                    'safety_factor', 'reconr_err_max', 'reconr_err_lim',
+                    'reconr_err_int')
+            for key in keys:
+                value = get_text(elem, key)
+                if value is not None:
+                    if key == 'enable':
+                        value = value in ('true', '1')
+                    elif key != 'library_path':
+                        value = float(value)
+                    self.sqrtt_e[key] = value
+
     def _create_fission_neutrons_from_xml_element(self, root):
         text = get_text(root, 'create_fission_neutrons')
         if text is not None:
@@ -2627,6 +2703,7 @@ class Settings:
         self._create_track_subelement(element)
         self._create_ufs_mesh_subelement(element, mesh_memo)
         self._create_resonance_scattering_subelement(element)
+        self._create_sqrtt_e_subelement(element) 
         self._create_volume_calcs_subelement(element)
         self._create_create_fission_neutrons_subelement(element)
         self._create_create_delayed_neutrons_subelement(element)
@@ -2747,6 +2824,7 @@ class Settings:
         settings._track_from_xml_element(elem)
         settings._ufs_mesh_from_xml_element(elem, meshes)
         settings._resonance_scattering_from_xml_element(elem)
+        settings._sqrtt_e_from_xml_element(elem)
         settings._create_fission_neutrons_from_xml_element(elem)
         settings._create_delayed_neutrons_from_xml_element(elem)
         settings._delayed_photon_scaling_from_xml_element(elem)

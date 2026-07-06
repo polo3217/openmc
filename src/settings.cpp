@@ -105,7 +105,7 @@ std::string weight_windows_file;
 std::string properties_file;
 
 int32_t n_inactive {0};
-int32_t max_lost_particles {10}; 
+int32_t max_lost_particles {100}; 
 double rel_max_lost_particles {1.0e-6};
 int32_t max_write_lost_particles {-1};
 int32_t gen_per_batch {1};
@@ -1266,6 +1266,17 @@ void read_settings_xml(pugi::xml_node root)
        sqrtt_e_config::safety_factor_sqrtte =
          std::stod(get_node_value(node_sqrtt_e, "safety_factor"));
      }
+
+       // RECONR tolerances (nested under sqrtt_e since reconr is part of it)
+      if (check_for_node(node_sqrtt_e, "reconr_err_max")) {
+        sqrtt_e_config::reconr_err_max = std::stod(get_node_value(node_sqrtt_e, "reconr_err_max"));
+      }
+      if (check_for_node(node_sqrtt_e, "reconr_err_lim")) {
+        sqrtt_e_config::reconr_err_lim = std::stod(get_node_value(node_sqrtt_e, "reconr_err_lim"));
+      }
+      if (check_for_node(node_sqrtt_e, "reconr_err_int")) {
+        sqrtt_e_config::reconr_err_int = std::stod(get_node_value(node_sqrtt_e, "reconr_err_int"));
+      }
 
      // Validation
      if (sqrtt_e_config::enabled) {

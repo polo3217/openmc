@@ -83,6 +83,11 @@ extern double T_max;
 // Final returned XS = (1 + safety_factor) * raw_majorant
 extern double safety_factor_sqrtte;
 
+// RECONR reconstruction tolerances (only used when enabled == true).
+extern double reconr_err_max;   //!< Coarse (pass 1) relative tolerance
+extern double reconr_err_lim;   //!< Fine (pass 2) relative tolerance
+extern double reconr_err_int;   //!< Area (integral) threshold, pass 2
+
 } // namespace sqrtt_e_config
 
 //============================================================================

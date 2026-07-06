@@ -1,3 +1,9 @@
+// [RECONR CHANGE] Added <algorithm> and <cmath> for std::sqrt/std::max used by
+// the sqrt(E) lookup and the resolved-region bounds logic below. (The reconr
+// reconstruction itself, and its <cstdio>/<cstdlib>/<unordered_map> includes,
+// now live in majorant_reconr.cpp.)
+#include <algorithm>
+#include <cmath>
 #include <fstream>
 
 #include <fmt/core.h>
@@ -129,6 +135,20 @@ void Majorant::write_ascii(const std::string& filename) const
 // NeutronMajorant implementation
 //==============================================================================
 
+// [RECONR CHANGE] The RECONR/WMP resolved-range path applies to a nuclide only
+// when sqrtT_E is enabled AND the nuclide has windowed-multipole data AND a
+// sqrtT_E (a,b) coefficient table is loaded for it. Only under these conditions
+// does calculate_max_smooth_xs() route through evaluate_sqrtt_e_nuclide() with
+// no ACE fallback, so this is exactly the per-nuclide condition under which the
+// "no ACE in the resolved range" guarantee holds.
+namespace {
+bool resolved_reconr_applies(const Nuclide & nuc)
+{
+  return sqrtt_e_config::enabled && static_cast<bool>(nuc.multipole_) &&
+         data::sqrtt_e_tables.count(nuc.name_) > 0;
+}
+} // namespace
+
 NeutronMajorant::NeutronMajorant(int i_universe)
   : Majorant(i_universe)
 { }
@@ -136,7 +156,18 @@ NeutronMajorant::NeutronMajorant(int i_universe)
 double NeutronMajorant::calculate_neutron_xs(double energy) const
 {
   const int i_grid = get_i_grid(energy, grid_);
-  return interpolate_lin_1D(grid_.energy[i_grid], grid_.energy[i_grid + 1], xs_[i_grid], xs_[i_grid + 1], energy);
+  // [RECONR CHANGE] When the RECONR/WMP path is active, interpolate in sqrt(E)
+  // space (the WMP windows are equispaced in sqrt(E) and the reconstruction's
+  // convergence is measured against sqrt(E)-linear interpolation). When it is
+  // not active, fall back to the original linear-in-E interpolation so behavior
+  // is byte-for-byte the legacy path.
+  if (NeutronMajorant::reconr_active_) {
+    return interpolate_lin_1D(std::sqrt(grid_.energy[i_grid]),
+      std::sqrt(grid_.energy[i_grid + 1]), xs_[i_grid], xs_[i_grid + 1],
+      std::sqrt(energy));
+  }
+  return interpolate_lin_1D(grid_.energy[i_grid], grid_.energy[i_grid + 1],
+    xs_[i_grid], xs_[i_grid + 1], energy);
 }
 
 void NeutronMajorant::compute_unionized_grid()
@@ -144,6 +175,16 @@ void NeutronMajorant::compute_unionized_grid()
   // In the event the majorant needs to be re-generated (e.g. in-memory for
   // multiphysics), we need to reset the unionized grid.
   grid_.energy.clear();
+
+  // [RECONR CHANGE] The RECONR/WMP resolved-range path is active iff sqrtT_E is
+  // enabled. When inactive, every branch below reduces to the original
+  // ACE-based unionization.
+  NeutronMajorant::reconr_active_ = sqrtt_e_config::enabled;
+
+  // [RECONR CHANGE] Track WMP nuclides that fall back to ACE because no sqrtT_E
+  // (a,b) table is loaded, so we can warn that the "no ACE in resolved range"
+  // guarantee does not hold for them.
+  std::set<std::string> wmp_without_table;
 
   // This function generates a unionized cross section grid between smooth cross
   // sections and URR probability table grids.
@@ -157,23 +198,97 @@ void NeutronMajorant::compute_unionized_grid()
       }
 
       const auto & nuclide = data::nuclides[i_nuclide];
+
       // ======================================================================
-      // Unionizing the URR energy grids.
+      // [RECONR CHANGE] Per-nuclide grid handling, gated on sqrtT_E.
+      //
+      // sqrtT_E DISABLED (reconr_active_ == false):
+      //   Original behavior - insert URR grids, then every ACE smooth-grid
+      //   energy point for the nuclide.
+      //
+      // sqrtT_E ENABLED (reconr_active_ == true):
+      //   - URR grids inserted as before (and the URR onset recorded).
+      //   - For a nuclide with WMP data AND a loaded (a,b) table, the resolved
+      //     region [max(E_min, wmp.E_min_), URR onset] uses a RECONR grid built
+      //     from the WMP/sqrtT_E majorant (no ACE), and ACE points are kept
+      //     only below the WMP range (thermal, needed for S(a,b)).
+      //   - Any other nuclide (non-WMP, or WMP missing its table) falls back to
+      //     the original ACE smooth union; the latter case is recorded for a
+      //     warning since the guarantee does not hold there.
+      // ======================================================================
+
+      // ----------------------------------------------------------------------
+      // Unionizing the URR energy grids. (Unchanged method; added urr_onset.)
+      double urr_onset = INFTY;
       if (nuclide->urr_present_ && settings::urr_ptables_on) {
         for (const auto & nuc_urr : nuclide->urr_data_) {
           grid_.energy.insert(grid_.energy.end(), nuc_urr.energy_.begin(), nuc_urr.energy_.end());
+          if (!nuc_urr.energy_.empty()) {
+            urr_onset = std::min(urr_onset, nuc_urr.energy_.front());
+          }
         }
       }
 
-      // ======================================================================
-      // Unionize the smooth cross section energy grids.
-      for (const auto & nuc_grid : nuclide->grid_) {
-        grid_.energy.insert(grid_.energy.end(), nuc_grid.energy.begin(), nuc_grid.energy.end());
+      if (NeutronMajorant::reconr_active_ && resolved_reconr_applies(*nuclide)) {
+        // --------------------------------------------------------------------
+        // RECONR/WMP resolved-range path (guaranteed ACE-free in [E_lo, E_hi]).
+        const auto & mp = *nuclide->multipole_;
+
+        // Resolved region bounds: [max(E_min, wmp.E_min_), URR onset].
+        const double E_lo = std::max(data::energy_min[i_neutron_], mp.E_min_);
+        double E_hi = std::min(mp.E_max_, data::energy_max[i_neutron_]);
+        if (urr_onset < E_hi) {
+          E_hi = urr_onset; // hand the URR region over to the ptable method
+        }
+
+        // Keep the ACE grid points below the WMP range (the thermal region) and above the WMP range,
+        // so S(a,b) handling retains its native resolution there.
+        for (const auto & nuc_grid : nuclide->grid_) {
+          for (double e : nuc_grid.energy) {
+            if (e < E_lo || e > E_hi) {
+              grid_.energy.push_back(e);
+            }
+          }
+        }
+
+        // Insert the RECONR-reconstructed grid over the resolved region.
+        if (E_hi > E_lo) {
+          auto reconr_grid = reconstruct_nuclide_smooth_grid(*nuclide, E_lo, E_hi);
+          grid_.energy.insert(
+            grid_.energy.end(), reconr_grid.begin(), reconr_grid.end());
+        }
+      } else {
+        // --------------------------------------------------------------------
+        // Original ACE smooth union (sqrtT_E disabled, non-WMP nuclide, or WMP
+        // nuclide missing its (a,b) table). Record the last case for a warning.
+        if (NeutronMajorant::reconr_active_ && nuclide->multipole_) {
+          wmp_without_table.insert(nuclide->name_);
+        }
+        for (const auto & nuc_grid : nuclide->grid_) {
+          grid_.energy.insert(grid_.energy.end(), nuc_grid.energy.begin(), nuc_grid.energy.end());
+        }
       }
 
       processed_nuclides.insert(i_nuclide);
     }
   }
+
+  // [RECONR CHANGE] If sqrtT_E is enabled but some WMP nuclides had no loaded
+  // (a,b) table, they used ACE in the resolved range. Warn so the user knows
+  // the "no ACE in the resolved range" guarantee is incomplete for these.
+  if (NeutronMajorant::reconr_active_ && !wmp_without_table.empty()) {
+    std::string names;
+    for (const auto & n : wmp_without_table) {
+      if (!names.empty()) names += ", ";
+      names += n;
+    }
+    warning(fmt::format(
+      "sqrtT_E majorant: {} WMP nuclide(s) have no sqrtT_E (a,b) table loaded "
+      "and fell back to ACE in the resolved range: {}. Generate their tables "
+      "to make the resolved range fully ACE-free.",
+      wmp_without_table.size(), names));
+  }
+
   std::sort(grid_.energy.begin(), grid_.energy.end());
   auto unique_end = std::unique(grid_.energy.begin(), grid_.energy.end());
   grid_.energy.resize(std::distance(grid_.energy.begin(), unique_end));
@@ -244,11 +359,22 @@ void NeutronMajorant::fill_material_maj_xs(const Material & mat, double max_dens
       // the bound cross section in the thermal scattering region.
       double micro_smooth_tot_xs = 0.0;
       if (i_sab >= 0) {
-        // Thermal scattering cross sections using S(a,b) tables.
+        // Thermal scattering cross sections using S(a,b) tables. (Unchanged.)
         micro_smooth_tot_xs = calculate_max_sab_tot_xs(union_energy, i_sab, sab_frac, *nuclide);
       } else {
-        // Free gas smooth cross section
+        // [RECONR CHANGE] Free gas smooth cross section. calculate_max_smooth_xs
+        // routes through evaluate_sqrtt_e_nuclide() (WMP, no ACE) when sqrtT_E is
+        // enabled and applicable for this nuclide/energy, and through the ACE
+        // discrete-temperature max otherwise. When the RECONR/WMP path is active
+        // we inflate by the conservativeness margin (safety_factor_ ==
+        // 1 + reconr_err_max_) so the piecewise-linear sqrt(E) transport lookup
+        // bounds the true cross section between reconstructed grid points. When
+        // inactive, behavior is the original (no inflation). The S(a,b) branch
+        // above is intentionally left untouched in both cases.
         micro_smooth_tot_xs = calculate_max_smooth_xs(union_energy, *nuclide);
+        if (NeutronMajorant::reconr_active_) {
+          micro_smooth_tot_xs *= safety_factor_;
+        }
       }
 
       // ======================================================================

@@ -55,7 +55,7 @@ namespace sqrtt_e_config {
 
 bool        enabled       = false;   // OFF by default — opt-in
 std::string library_path  =
-  "/home/paule/open_mc_projects/MC-1D_DT/structured_code/src/hdf5_data";
+  "/home/pevraert/library_generation/hdf5_files/majorant_wmp";
 double      T_min         = 293.0;
 double      T_max         = 3000.0;
 double      safety_factor_sqrtte = 0.0;

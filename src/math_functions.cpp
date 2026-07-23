@@ -892,6 +892,21 @@ double spline_integrate(int n, const double x[], const double y[],
   return s;
 }
 
+
+std::complex<double> zpf8h(std::complex<double> z)
+{
+  z += std::complex<double>(0.9j);
+  const auto zz = z * z;
+  constexpr std::array<std::complex<double>, 8> aa8 = {+11.7559071436993,
+    -32.310199761603j, -21.9357456686406, 31.490536152863j, 6.75847413957232, 
+	-8.07354660639634j, -0.507771291744591, 0.564189504758109j};
+  constexpr std::array<std::complex<double>, 5> bb8 = {6.5625, 
+    -52.5, 52.5, -14.0, 1.0};
+  return (((((((aa8[7]*z+aa8[6])*z+aa8[5])*z+aa8[4])*z+aa8[3])*z+aa8[2])*z+aa8[1])*z+aa8[0]) \
+          / ((((bb8[4]*zz+bb8[3])*zz+bb8[2])*zz+bb8[1])*zz+bb8[0]);
+}
+
+
 std::complex<double> faddeeva(std::complex<double> z)
 {
   // Technically, the value we want is given by the equation:
@@ -908,8 +923,9 @@ std::complex<double> faddeeva(std::complex<double> z)
   // For imag(z) < 0, w_int(z) = -conjg(w_fun(conjg(z)))
 
   // Note that Faddeeva::w will interpret zero as machine epsilon
-  return z.imag() > 0.0 ? Faddeeva::w(z)
-                        : -std::conj(Faddeeva::w(std::conj(z)));
+  // #define w_impl Faddeeva::w
+  #define w_impl zpf8h
+  return z.imag() > 0.0 ? w_impl(z) : -std::conj(w_impl(std::conj(z)));
 }
 
 std::complex<double> w_derivative(std::complex<double> z, int order)

@@ -56,6 +56,7 @@ Majorant::Majorant(int i_universe)
       // Loop over instances. TODO: confirm if this is unecessary and use 0 instead?
       for (int instance = 0; instance < cell->n_instances(); ++instance) {
         int i_material = cell->material(instance);
+        if (i_material == C_NONE) continue;  // skip void cells
 
         // Check to see if we've found the contained material yet. If not, add to the set
         // of materials discovered and add to the map of density multipliers.
@@ -81,6 +82,7 @@ Majorant::Majorant(int i_universe)
           // Check to see if we've found the contained material instance yet. If not, add
           // to the set of materials discovered and add to the map of density multipliers.
           int i_material = contained_cell->material(instance);
+          if (i_material == C_NONE) continue;  // skip void cells
           if (unique_materials.count(i_material) == 0) {
             unique_materials.emplace(i_material);
             max_density_mult_[i_material] = cell->density_mult(instance);
@@ -120,6 +122,17 @@ void Majorant::compute_majorant()
     }
     std::fill(material_maj_xs.begin(), material_maj_xs.end(), 0.0);
   }
+    //changed for RR and URR boudaries issue -- take the max of the last in RR and the first in URR 
+    
+      for (const auto& [lo, hi] : flat_intervals_) {
+        double m = 0.0;
+        for (int i = 0; i < xs_.size(); ++i)
+          if (grid_.energy[i] >= lo && grid_.energy[i] <= hi)
+            m = std::max(m, xs_[i]);
+        for (int i = 0; i < xs_.size(); ++i)
+          if (grid_.energy[i] >= lo && grid_.energy[i] <= hi)
+            xs_[i] = m;
+      }  
 }
 
 void Majorant::write_ascii(const std::string& filename) const
@@ -155,19 +168,46 @@ NeutronMajorant::NeutronMajorant(int i_universe)
 
 double NeutronMajorant::calculate_neutron_xs(double energy) const
 {
+  // Clamp to grid bounds — below the minimum, use the first grid value.
+  if (energy <= grid_.energy.front()) return xs_.front();
+  if (energy >= grid_.energy.back())  return xs_.back();
   const int i_grid = get_i_grid(energy, grid_);
-  // [RECONR CHANGE] When the RECONR/WMP path is active, interpolate in sqrt(E)
-  // space (the WMP windows are equispaced in sqrt(E) and the reconstruction's
-  // convergence is measured against sqrt(E)-linear interpolation). When it is
-  // not active, fall back to the original linear-in-E interpolation so behavior
-  // is byte-for-byte the legacy path.
+
+  // ---- DIAGNOSTIC: verify grid index and interpolated value ----
+  // Check that get_i_grid returned an index actually bracketing `energy`.
+  // If this fires, get_i_grid is handing back an index whose interval does
+  // NOT contain the energy, so interpolate_lin_1D extrapolates below.
+  if (!(grid_.energy[i_grid] <= energy && energy <= grid_.energy[i_grid + 1])) {
+    fatal_error(fmt::format(
+      "Majorant grid index out of bracket: energy={:.9e} not in "
+      "[{:.9e}, {:.9e}] (i_grid={}, grid_size={})",
+      energy, grid_.energy[i_grid], grid_.energy[i_grid + 1],
+      i_grid, grid_.energy.size()));
+  }
+  // ---- end diagnostic ----
+
+  double result;
   if (NeutronMajorant::reconr_active_) {
-    return interpolate_lin_1D(std::sqrt(grid_.energy[i_grid]),
+    result = interpolate_lin_1D(std::sqrt(grid_.energy[i_grid]),
       std::sqrt(grid_.energy[i_grid + 1]), xs_[i_grid], xs_[i_grid + 1],
       std::sqrt(energy));
+  } else {
+    result = interpolate_lin_1D(grid_.energy[i_grid], grid_.energy[i_grid + 1],
+      xs_[i_grid], xs_[i_grid + 1], energy);
   }
-  return interpolate_lin_1D(grid_.energy[i_grid], grid_.energy[i_grid + 1],
-    xs_[i_grid], xs_[i_grid + 1], energy);
+
+  // ---- DIAGNOSTIC: verify the returned majorant is usable ----
+  // A non-finite or non-positive majorant produces a negative or
+  // astronomically large collision distance -> lost particle.
+  if (!std::isfinite(result) || result <= 0.0) {
+    fatal_error(fmt::format(
+      "Invalid majorant xs={:.9e} at energy={:.9e} "
+      "(i_grid={}, xs[i]={:.9e}, xs[i+1]={:.9e})",
+      result, energy, i_grid, xs_[i_grid], xs_[i_grid + 1]));
+  }
+  // ---- end diagnostic ----
+
+  return result;
 }
 
 void NeutronMajorant::compute_unionized_grid()
@@ -255,8 +295,16 @@ void NeutronMajorant::compute_unionized_grid()
         if (E_hi > E_lo) {
           auto reconr_grid = reconstruct_nuclide_smooth_grid(*nuclide, E_lo, E_hi);
           grid_.energy.insert(
-            grid_.energy.end(), reconr_grid.begin(), reconr_grid.end());
-        }
+          grid_.energy.end(), reconr_grid.begin(), reconr_grid.end());
+            
+          if (!reconr_grid.empty() && urr_onset < INFTY) {
+                    double gap_lo = reconr_grid.back();   // top of reconstructed resolved range
+                    double gap_hi = urr_onset;            // first URR point
+                    if (gap_hi > gap_lo) {
+                      flat_intervals_.emplace_back(gap_lo, gap_hi);
+                    }
+                  }
+       }
       } else {
         // --------------------------------------------------------------------
         // Original ACE smooth union (sqrtT_E disabled, non-WMP nuclide, or WMP
@@ -289,23 +337,52 @@ void NeutronMajorant::compute_unionized_grid()
       wmp_without_table.size(), names));
   }
 
+  // Sort and remove exact duplicates from the assembled grid.
   std::sort(grid_.energy.begin(), grid_.energy.end());
   auto unique_end = std::unique(grid_.energy.begin(), grid_.energy.end());
   grid_.energy.resize(std::distance(grid_.energy.begin(), unique_end));
 
-  // remove all values below the minimum neutron energy
-  auto min_it = grid_.energy.begin();
-  while (*min_it < data::energy_min[i_neutron_]) { min_it++; }
-  grid_.energy.erase(grid_.energy.begin(), min_it + 1);
-  // insert the minimum neutron energy at the beginning
-  grid_.energy.insert(grid_.energy.begin(), data::energy_min[i_neutron_]);
+  // --------------------------------------------------------------------------
+  // [EDGE FIX] Clamp the grid to [E_min, E_max] without creating a degenerate
+  // (zero-width) interval at either end.
+  //
+  // The previous erase/insert logic could leave two identical points at the
+  // low edge (e.g. [1e-5, 1e-5, ...]) when the grid already contained a point
+  // exactly equal to E_min. A zero-width first interval makes
+  // interpolate_lin_1D divide by zero -> NaN/Inf majorant -> lost particle.
+  //
+  // std::lower_bound / std::upper_bound handle the "boundary already present"
+  // case cleanly, and the explicit front()/back() checks guarantee the exact
+  // bound is present exactly once.
+  // --------------------------------------------------------------------------
+  const double E_min = data::energy_min[i_neutron_];
+  const double E_max = data::energy_max[i_neutron_];
 
-  // remove all values above the maximum neutron energy
-  auto max_it = --grid_.energy.end();
-  while (*max_it > data::energy_max[i_neutron_]) { max_it--; }
-  grid_.energy.erase(max_it - 1, grid_.energy.end());
-  // insert the maximum neutron energy at the end
-  grid_.energy.insert(grid_.energy.end(), data::energy_max[i_neutron_]);
+  // Drop everything strictly below E_min, then ensure E_min is present once.
+  {
+    auto lo = std::lower_bound(grid_.energy.begin(), grid_.energy.end(), E_min);
+    grid_.energy.erase(grid_.energy.begin(), lo);
+    if (grid_.energy.empty() || grid_.energy.front() != E_min) {
+      grid_.energy.insert(grid_.energy.begin(), E_min);
+    }
+  }
+
+  // Drop everything strictly above E_max, then ensure E_max is present once.
+  {
+    auto hi = std::upper_bound(grid_.energy.begin(), grid_.energy.end(), E_max);
+    grid_.energy.erase(hi, grid_.energy.end());
+    if (grid_.energy.empty() || grid_.energy.back() != E_max) {
+      grid_.energy.push_back(E_max);
+    }
+  }
+
+  // [EDGE FIX] Defensive: after clamping, guarantee no zero-width intervals
+  // survive anywhere (protects the interpolation from any duplicate that a
+  // reconstructed sub-grid might have introduced, not just at the edges).
+  {
+    auto dup_end = std::unique(grid_.energy.begin(), grid_.energy.end());
+    grid_.energy.resize(std::distance(grid_.energy.begin(), dup_end));
+  }
 
   // Initialize the grid for fast lookups.
   grid_.init();
@@ -531,6 +608,9 @@ int NeutronMajorant::get_i_grid(double energy, const Nuclide::EnergyGrid & grid)
 {
   // Find energy index on energy grid
   int i_log_union = std::log(energy / data::energy_min[i_neutron_]) / simulation::log_spacing;
+  
+  i_log_union = std::max(0, std::min(i_log_union, 
+                       static_cast<int>(grid.grid_index.size()) - 2));
 
   int i_grid;
   if (energy < grid.energy.front()) {
@@ -748,6 +828,8 @@ void create_majorants()
   stats::n_fb_no_wmp.load(),
   stats::n_fb_out_of_range.load(),
   stats::n_fb_no_table.load()), 5);
+
+
   }
 
  }

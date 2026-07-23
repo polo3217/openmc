@@ -178,8 +178,7 @@ void Particle::from_source(const SourceSite* src)
     g_last() = static_cast<int>(src->E);
     E() = data::mg.energy_bin_avg_[g()];
   }
-
-  E_last() = E(); // maybe should be 0.0?
+  E_last() = E();
   time() = src->time;
   time_last() = src->time;
   parent_nuclide() = src->parent_nuclide;
@@ -222,12 +221,8 @@ void Particle::event_calculate_xs()
   // beginning of the history and again for any secondary particles
   if (lowest_coord().cell() == C_NONE) {
     if (!exhaustive_find_cell(*this)) {
-      if (!delta_tracking()) {
-        wgt() = 0.0;
-      } else {
-        mark_as_lost("Could not find the cell containing particle " +
-                     std::to_string(id()));
-      }
+      mark_as_lost(
+        "Could not find the cell containing particle " + std::to_string(id()));
       return;
     }
 
@@ -317,7 +312,8 @@ void Particle::event_advance()
   }
 
   // Score track-length estimate of k-eff
-  if (settings::run_mode == RunMode::EIGENVALUE && type().is_neutron() && !delta_tracking()) {
+  if (settings::run_mode == RunMode::EIGENVALUE && type().is_neutron() &&
+      !delta_tracking()) {
     keff_tally_tracklength() += wgt() * distance * macro_xs().nu_fission;
   }
 
@@ -339,20 +335,40 @@ void Particle::event_delta_advance()
   }
 
   // Sample distance to next position
-  if (type() == ParticleType::electron() || type() == ParticleType::positron()) {
+  if (type() == ParticleType::electron() ||
+      type() == ParticleType::positron()) {
     // Electrons/positrons don't move
     collision_distance() = 0.0;
+  } else if (majorant() == 0.0) {
+    // For a void majorant (rare but possible for a source in a void),
+    // the collision distance is infinity.
+    collision_distance() = INFINITY;
   } else {
     // Sample collision distance based on the majorant for this energy.
     collision_distance() = -std::log(prn(current_seed())) / majorant();
   }
 
-  // Update distance to problem boundary
+  // Update distance to problem boundary. Particles with large majorant
+  // cross sections will tunnel out of the domain if a floating point
+  // tolerance is not specified on the boundary distance calculation.
   boundary() = distance_to_external_boundary(*this);
+  boundary().distance() -= FP_REL_PRECISION;
 
-  // Move to the external boundary or delta tracking collision site.
-  double distance = std::min(collision_distance(), boundary().distance() - FP_REL_PRECISION);
-  r() += distance * u();
+  double speed = this->speed();
+  double time_cutoff = settings::time_cutoff[type().transport_index()];
+  double distance_cutoff =
+    (time_cutoff < INFTY) ? (time_cutoff - time()) * speed : INFTY;
+
+  // Move to the external boundary, delta tracking collision site, or time
+  // cutoff distance.
+  double distance =
+    std::min({collision_distance(), boundary().distance(), distance_cutoff});
+  move_distance(distance);
+
+  // Advance particle in time.
+  double dt = distance / speed;
+  time() += dt;
+  lifetime() += dt;
 
   // Need to locate the particle at the collision site or boundary.
   for (int j = 0; j < n_coord(); ++j) {
@@ -360,12 +376,18 @@ void Particle::event_delta_advance()
   }
   if (!exhaustive_find_cell(*this)) {
     // We've lost this particle.
-    mark_as_lost(fmt::format("Particle {} could not be located while running delta tracking!", id()));
+    mark_as_lost(fmt::format(
+      "Particle {} could not be located while running delta tracking!", id()));
     return;
   }
 
   // Force re-calculation of material properties at the collision site.
   material_last() = C_NONE;
+
+  // Set particle weight to zero if it hit the time boundary
+  if (distance == distance_cutoff) {
+    wgt() = 0.0;
+  }
 }
 
 void Particle::event_cross_surface()
@@ -431,12 +453,6 @@ void Particle::event_cross_surface()
 
 void Particle::event_collide()
 {
-  // Store pre-collision particle properties
-  wgt_last() = wgt();
-  E_last() = E();
-  u_last() = u();
-  r_last() = r();
-
   // Score collision estimate of keff
   if (settings::run_mode == RunMode::EIGENVALUE && type().is_neutron()) {
     keff_tally_collision() += wgt() * macro_xs().nu_fission / macro_xs().total;
@@ -577,8 +593,8 @@ void Particle::event_revive_from_secondary(const SourceSite& site)
 void Particle::event_check_limit_and_revive()
 {
   // If particle has too many events, display warning and kill it
-  ++n_event();
-  if (n_event() == settings::max_particle_events && !delta_tracking()) {
+  n_event()++;
+  if (n_event() == settings::max_particle_events) {
     warning("Particle " + std::to_string(id()) +
             " underwent maximum number of events.");
     wgt() = 0.0;
@@ -825,10 +841,10 @@ void Particle::cross_reflective_bc(const Surface& surf, Direction new_u)
   // the lower universes.
   // (unless we're using a dagmc model, which has exactly one universe)
   n_coord() = 1;
-  if (surf.geom_type() != GeometryType::DAG && !neighbor_list_find_cell(*this)) {
-    exhaustive_find_cell(*this);
-    this->mark_as_lost("Couldn't find particle after reflecting from surface " +
-                       std::to_string(surf.id_) + ".");
+  if (surf.geom_type() != GeometryType::DAG &&
+      !neighbor_list_find_cell(*this)) {
+    mark_as_lost("Couldn't find particle after reflecting from surface " +
+                 std::to_string(surf.id_) + ".");
     return;
   }
 
@@ -892,10 +908,25 @@ void Particle::cross_periodic_bc(
 void Particle::update_majorant()
 {
   if (type().is_neutron()) {
-    majorant() = NeutronMajorant::safety_factor_ * data::n_majorant->calculate_neutron_xs(E());
+    majorant() = NeutronMajorant::safety_factor_ *
+                 data::n_majorant->calculate_neutron_xs(E());
   } else if (type().is_photon()) {
-    majorant() = PhotonMajorant::safety_factor_ * data::p_majorant->calculate_photon_xs(E());
+    majorant() = PhotonMajorant::safety_factor_ *
+                 data::p_majorant->calculate_photon_xs(E());
   }
+}
+
+bool Particle::kill_invalid_maj()
+{
+  if (alive() && (macro_xs().total / majorant() > 1.0)) {
+    mark_as_lost(
+      fmt::format("Ratio of the total cross section ({}) to the majorant "
+                  "cross section ({}) for particle {} ({}) with energy {} is "
+                  "greater than unity!",
+        macro_xs().total, majorant(), id(), type().str(), E()));
+    return true;
+  }
+  return false;
 }
 
 void Particle::mark_as_lost(const char* message)
@@ -966,12 +997,6 @@ void Particle::write_restart() const
     }
     write_dataset(file_id, "id", id());
     write_dataset(file_id, "type", type().pdg_number());
-
-    double sig_t = macro_xs().total;
-    double sig_m = majorant();
-    write_dataset(file_id, "sigma_total",    sig_t);
-    write_dataset(file_id, "sigma_majorant", sig_m);
-    write_dataset(file_id, "ratio",          (sig_m > 0.0) ? sig_t / sig_m : 0.0);
 
     // Get source site data for the particle that got lost
     int64_t i = current_work();

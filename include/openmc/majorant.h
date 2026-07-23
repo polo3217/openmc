@@ -61,6 +61,9 @@ protected:
   virtual void fill_material_maj_xs(const Material & mat, double max_density_mult,
     const std::vector<double> & to_grid, std::vector<double> & mat_maj) = 0;
 
+  //! For the edge between RR and URR in wmp configuration
+  std::vector<std::pair<double,double>> flat_intervals_;
+
   //! \brief Helper function to perform linear interpolation.
   //
   //! \param[in] x_0 The first x coordinate
@@ -144,6 +147,7 @@ private:
   //----------------------------------------------------------------------------
   // Private Methods
   bool reconr_active_;
+
 
   //! \brief Compute the maximum smooth microscopic total cross section in units of [barn].
   //

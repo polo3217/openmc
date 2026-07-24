@@ -43,6 +43,8 @@ public:
   //! \brief Populate the majorant cross section.
   void compute_majorant();
 
+
+
   //! \brief Write the majorant cross section to a CSV file for visualization
   //         TODO: remove this when done prototyping.
   //
@@ -119,10 +121,20 @@ public:
 
   virtual void compute_unionized_grid() override final;
 
+
+
   //! \brief Calculate the macroscopic majorant cross section in units of [cm^-1]
   //
   //! \param[in] energy The energy to compute the cross section at in [eV]
   double calculate_neutron_xs(double energy) const;
+
+
+
+  //! \brief Remove grid points whose neighbours' chord already bounds them.
+  //! Pure arithmetic on stored values — no cross section is re-evaluated.
+  //! \param tol      maximum relative slack the chord may add
+  //! \param max_span cap on how many points one chord may replace
+  void thin_grid(double tol, int max_span = 64);
 
   //----------------------------------------------------------------------------
   // Data members

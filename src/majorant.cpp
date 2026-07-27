@@ -122,17 +122,25 @@ void Majorant::compute_majorant()
     }
     std::fill(material_maj_xs.begin(), material_maj_xs.end(), 0.0);
   }
-    //changed for RR and URR boudaries issue -- take the max of the last in RR and the first in URR 
-    
-      for (const auto& [lo, hi] : flat_intervals_) {
-        double m = 0.0;
-        for (int i = 0; i < xs_.size(); ++i)
-          if (grid_.energy[i] >= lo && grid_.energy[i] <= hi)
-            m = std::max(m, xs_[i]);
-        for (int i = 0; i < xs_.size(); ++i)
-          if (grid_.energy[i] >= lo && grid_.energy[i] <= hi)
-            xs_[i] = m;
-      }  
+  // RR/URR boundary fixup: at each resolved->URR handoff, lift the last
+  // resolved point and the first URR point to their shared maximum, so the
+  // majorant does not step *down* across the boundary. Only the two boundary
+  // points are touched; the region between them keeps its own values.
+  for (const auto& [e_last_rr, e_first_urr] : flat_intervals_) {
+    // Locate the two boundary grid points.
+    auto it_lo = std::lower_bound(grid_.energy.begin(), grid_.energy.end(),
+                                  e_last_rr);
+    auto it_hi = std::lower_bound(grid_.energy.begin(), grid_.energy.end(),
+                                  e_first_urr);
+    if (it_lo == grid_.energy.end() || it_hi == grid_.energy.end()) continue;
+
+    const int i_lo = static_cast<int>(it_lo - grid_.energy.begin());
+    const int i_hi = static_cast<int>(it_hi - grid_.energy.begin());
+
+    const double m = std::max(xs_[i_lo], xs_[i_hi]);
+    xs_[i_lo] = m;
+    xs_[i_hi] = m;
+  }
 }
 
 void Majorant::write_ascii(const std::string& filename) const
@@ -160,7 +168,7 @@ namespace {
 //! Majorant thinning tolerance. A removed point may sit at most this far
 //! below the chord that replaces it — negligible against the (1 + err_max)
 //! conservativeness margin already applied in fill_material_maj_xs.
-constexpr double THIN_TOL = 1.0e-4;
+constexpr double THIN_TOL = 1.0e-3;
 
 //! Cap on how many points one chord may replace. Bounds the inner re-check,
 //! which would otherwise go quadratic on flattened RR/URR plateaus.
@@ -405,14 +413,12 @@ void NeutronMajorant::thin_grid(double tol, int max_span)
   const int N = static_cast<int>(grid_.energy.size());
   if (N < 3 || tol <= 0.0) return;
 
-  // Copies of the originals. The widening chord is always tested against
-  // these, never against the thinned polyline — otherwise error compounds
-  // silently along a long removal run.
+  // Originals — the widening chord is always tested against these, never
+  // against the thinned polyline, so error cannot compound along a run.
   const std::vector<double> E = grid_.energy;
   const std::vector<double> S = xs_;
 
-  // Interpolation variable. MUST match calculate_neutron_xs() or the
-  // guarantee does not transfer.
+  // Interpolation variable. MUST match calculate_neutron_xs().
   std::vector<double> u(N);
   if (NeutronMajorant::reconr_active_) {
     for (int i = 0; i < N; ++i) u[i] = std::sqrt(E[i]);
@@ -420,11 +426,11 @@ void NeutronMajorant::thin_grid(double tol, int max_span)
     u = E;
   }
 
-  // Greedy one-sided thinning. The test is exact, not sampled: the majorant
-  // is piecewise linear on this grid, so chord - majorant is linear on each
-  // half of the span and vanishes at both ends; its extremum is therefore at
-  // the junction, and checking the removed points proves the bound holds
-  // across the whole span.
+  // Greedy thinning with a SYMMETRIC tolerance: a point is removable when the
+  // chord of its surviving neighbours is within tol of it on either side.
+  // Deficits up to tol are permitted here and reabsorbed by the global lift
+  // applied afterwards. The symmetric test is what rejects a chord diving
+  // under a resonance peak — do not weaken it to one-sided.
   std::vector<int> keep;
   keep.reserve(N);
   keep.push_back(0);
@@ -437,8 +443,7 @@ void NeutronMajorant::thin_grid(double tol, int max_span)
       for (int k = a + 1; k < c; ++k) {
         const double f = (u[k] - u[a]) / du;
         const double chord = S[a] + f * (S[c] - S[a]);
-        if (chord < S[k]) { ok = false; break; }                    // bound broken
-        if (S[k] > 0.0 && (chord - S[k]) > tol * S[k]) {            // too loose
+        if (S[k] > 0.0 && std::abs(chord - S[k]) > tol * S[k]) {
           ok = false; break;
         }
       }
@@ -456,51 +461,77 @@ void NeutronMajorant::thin_grid(double tol, int max_span)
   }
   keep.push_back(N - 1);
 
-  // Verification: interpolate the thinned polyline back onto every original
-  // energy and confirm it never dips below. Redundant given the proof above,
-  // but O(N) and it catches the one thing that would silently break the
-  // bound — an interpolation-space mismatch with calculate_neutron_xs().
+  // Compact both arrays onto the kept indices.
+  const int M = static_cast<int>(keep.size());
+  std::vector<double> E_thin, S_thin, u_thin;
+  E_thin.reserve(M); S_thin.reserve(M); u_thin.reserve(M);
+  for (int i : keep) {
+    E_thin.push_back(E[i]);
+    S_thin.push_back(S[i]);
+    u_thin.push_back(u[i]);
+  }
+
+  // Lift the whole thinned grid to reabsorb the symmetric-thinning deficit,
+  // restoring a strict majorant everywhere. 1/(1-tol) strictly covers a tol
+  // deficit; (1+tol) covers it only to O(tol^2).
+  const double lift = 1.0 / (1.0 - tol);
+  for (auto& v : S_thin) v *= lift;
+
+  // Verification on the FINAL grid: interpolate the lifted, compacted polyline
+  // back onto every original energy and confirm it never dips below the
+  // original majorant. Interpolates in the compacted arrays with compacted
+  // indices, in the same space as calculate_neutron_xs().
   {
     int n_viol = 0;
     double worst = 1.0;
-    for (std::size_t j = 0; j + 1 < keep.size(); ++j) {
-      const int ia = keep[j], ib = keep[j + 1];
-      const double du_v = u[ib] - u[ia];
-      if (du_v <= 0.0) continue;
-      for (int i = ia + 1; i < ib; ++i) {
-        const double f = (u[i] - u[ia]) / du_v;
-        const double recon = S[ia] + f * (S[ib] - S[ia]);
-        if (recon < S[i]) {
-          ++n_viol;
-          if (S[i] > 0.0) worst = std::min(worst, recon / S[i]);
+    int seg = 0;                      // current thinned segment [seg, seg+1]
+    for (int i = 0; i < N; ++i) {
+      // Advance to the segment of the thinned grid containing u[i].
+      while (seg + 1 < M && u_thin[seg + 1] < u[i]) ++seg;
+      const double du_v = u_thin[seg + 1] - u_thin[seg];
+      double recon;
+      if (du_v <= 0.0) {
+        recon = std::max(S_thin[seg], S_thin[seg + 1]);
+      } else {
+        const double f = (u[i] - u_thin[seg]) / du_v;
+        recon = S_thin[seg] + f * (S_thin[seg + 1] - S_thin[seg]);
+      }
+      if (S[i] > 0.0 && recon < S[i]) {
+        const double ratio = recon / S[i];
+        if (ratio < worst) {
+          worst = ratio;
+          if (n_viol < 5) {
+            write_message(fmt::format(
+              "  thin viol: E={:.6e} recon={:.6e} true={:.6e} ratio={:.4f} "
+              "reconr_active={}",
+              E[i], recon, S[i], ratio,
+              NeutronMajorant::reconr_active_), 5);
+          }
         }
+        ++n_viol;
       }
     }
     if (n_viol > 0) {
       fatal_error(fmt::format(
         "Majorant thinning broke the bound at {} of {} original energies "
-        "(worst ratio {:.6f}). The thinning interpolation space does not "
-        "match calculate_neutron_xs().", n_viol, N, worst));
+        "after the 1/(1-tol) lift (worst ratio {:.6f}, tol={:g}). Check that "
+        "thin_grid and calculate_neutron_xs use the same interpolation space "
+        "(reconr_active_={}).",
+        n_viol, N, worst, tol, NeutronMajorant::reconr_active_));
     }
   }
 
-  // Compact both arrays.
-  grid_.energy.clear();
-  xs_.clear();
-  grid_.energy.reserve(keep.size());
-  xs_.reserve(keep.size());
-  for (int i : keep) {
-    grid_.energy.push_back(E[i]);
-    xs_.push_back(S[i]);
-  }
+  // Commit.
+  grid_.energy = std::move(E_thin);
+  xs_ = std::move(S_thin);
 
-  // get_i_grid() reads grid_.grid_index — it is stale after compaction.
+  // get_i_grid() reads grid_.grid_index — stale after compaction.
   grid_.init();
 
   write_message(fmt::format(
     "Majorant thinning: {} -> {} points ({:.1f}% removed, tol={:g}, "
-    "space={}).", N, keep.size(),
-    100.0 * static_cast<double>(N - keep.size()) / N, tol,
+    "space={}).", N, M,
+    100.0 * static_cast<double>(N - M) / N, tol,
     NeutronMajorant::reconr_active_ ? "sqrt(E)" : "E"), 6);
 }
 

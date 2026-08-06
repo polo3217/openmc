@@ -79,6 +79,8 @@ extern std::string library_path;
 extern double T_min;
 extern double T_max;
 
+extern double temp_margin;   //!< ± K widening on per-nuclide temperature bounds
+
 // Multiplicative safety factor applied to each per-nuclide majorant.
 // Final returned XS = (1 + safety_factor) * raw_majorant
 extern double safety_factor_sqrtte;

@@ -4,7 +4,11 @@
 #ifndef OPENMC_MAJORANT_H
 #define OPENMC_MAJORANT_H
 
+#include <map>
+#include <string>
+#include <utility>
 #include <vector>
+
 
 #include "openmc/material.h"
 #include "openmc/nuclide.h"
@@ -217,6 +221,16 @@ private:
   //! \param[out] e_half The (truncated) midpoint in [eV]
   //! \return true if the interval can no longer be refined (converged)
   bool reconr_truncate_midpoint(double e_last, double e_next, double & e_half) const;
+
+  //! Per-nuclide temperature bounds [T_lo, T_hi] in Kelvin, taken from the
+  //! cell temperatures where each nuclide appears and widened by
+  //! sqrtt_e_config::temp_margin. Empty when sqrtT_E is disabled.
+  std::map<std::string, std::pair<double, double>> nuclide_temp_bounds_;
+
+  //! Populate nuclide_temp_bounds_ from the geometry. Must run before any
+  //! calculate_max_smooth_xs() call (i.e. before reconstruction and fill).
+  void build_nuclide_temp_bounds();
+
 
   //----------------------------------------------------------------------------
   // Private data members

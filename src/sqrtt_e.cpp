@@ -58,6 +58,7 @@ std::string library_path  =
   "/home/pevraert/library_generation/hdf5_files/majorant_wmp";
 double      T_min         = 293.0;
 double      T_max         = 3000.0;
+double temp_margin = 30.0;
 double      safety_factor_sqrtte = 0.0;
 
 double reconr_err_max = 0.001;

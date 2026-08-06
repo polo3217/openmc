@@ -6,6 +6,7 @@
 #include <cmath>
 #include <fstream>
 
+
 #include <fmt/core.h>
 
 #include "openmc/capi.h"
@@ -104,6 +105,60 @@ Majorant::Majorant(int i_universe)
   }
 }
 
+void NeutronMajorant::build_nuclide_temp_bounds()
+{
+  nuclide_temp_bounds_.clear();
+  if (!sqrtt_e_config::enabled) return;
+
+  auto record = [&](int i_material, double T) {
+    if (i_material == C_NONE || i_material == MATERIAL_VOID || T <= 0.0) return;
+    const auto & mat = model::materials[i_material];
+    for (int i_nuc : mat->nuclide_) {
+      const std::string & name = data::nuclides[i_nuc]->name_;
+      auto it = nuclide_temp_bounds_.find(name);
+      if (it == nuclide_temp_bounds_.end()) {
+        nuclide_temp_bounds_[name] = {T, T};
+      } else {
+        it->second.first  = std::min(it->second.first, T);
+        it->second.second = std::max(it->second.second, T);
+      }
+    }
+  };
+
+  auto safe_temp = [](const Cell & c, int instance) -> double {
+    try { return c.temperature(instance); }
+    catch (...) { return -1.0; }   // temperature never set -> skipped
+  };
+
+  const auto & maj_uni = model::universes[maj_universe_];
+  for (int i_cell : maj_uni->cells_) {
+    const auto & cell = model::cells[i_cell];
+    if (cell->type_ == Fill::MATERIAL) {
+      for (int instance = 0; instance < cell->n_instances(); ++instance) {
+        record(cell->material(instance), safe_temp(*cell, instance));
+      }
+    } else {
+      const auto contained_cells = cell->get_contained_cells();
+      for (const auto & [i_con_cell, instances] : contained_cells) {
+        const auto & con_cell = model::cells[i_con_cell];
+        for (auto instance : instances) {
+          record(con_cell->material(instance), safe_temp(*con_cell, instance));
+        }
+      }
+    }
+  }
+
+  const double margin = sqrtt_e_config::temp_margin;
+  for (auto & [name, b] : nuclide_temp_bounds_) {
+    b.first  = std::max(1.0, b.first - margin);
+    b.second = b.second + margin;
+  }
+
+  write_message(fmt::format(
+    "sqrtT_E per-nuclide temperature bounds built for {} nuclide(s) "
+    "(±{:g} K margin).", nuclide_temp_bounds_.size(), margin), 6);
+}
+
 void Majorant::compute_majorant()
 {
   // Fill with zeros.
@@ -172,7 +227,7 @@ constexpr double THIN_TOL = 1.0e-3;
 
 //! Cap on how many points one chord may replace. Bounds the inner re-check,
 //! which would otherwise go quadratic on flattened RR/URR plateaus.
-constexpr int THIN_MAX_SPAN = 64;
+constexpr int THIN_MAX_SPAN = 3000;
 
 
 bool resolved_reconr_applies(const Nuclide & nuc)
@@ -240,6 +295,11 @@ void NeutronMajorant::compute_unionized_grid()
   // enabled. When inactive, every branch below reduces to the original
   // ACE-based unionization.
   NeutronMajorant::reconr_active_ = sqrtt_e_config::enabled;
+
+  // Per-nuclide temperature bounds from the geometry, used by
+  // calculate_max_smooth_xs() during both reconstruction and material fill.
+  // No-op when sqrtT_E is disabled (map stays empty -> global fallback).
+  build_nuclide_temp_bounds();
 
   // [RECONR CHANGE] Track WMP nuclides that fall back to ACE because no sqrtT_E
   // (a,b) table is loaded, so we can warn that the "no ACE in resolved range"
@@ -630,11 +690,21 @@ double NeutronMajorant::calculate_max_smooth_xs(double energy, const Nuclide & n
   // to calculate_max_sab_tot_xs() by fill_material_maj_xs().
   // ------------------------------------------------------------------
   {
+    // Per-nuclide temperature bounds from the geometry (±margin), falling
+    // back to the global config range when this nuclide has no entry
+    // (sqrtT_E disabled, or nuclide absent from the majorant's universe).
+    double T_lo = sqrtt_e_config::T_min;
+    double T_hi = sqrtt_e_config::T_max;
+    auto it_tb = nuclide_temp_bounds_.find(nuc.name_);
+    if (it_tb != nuclide_temp_bounds_.end()) {
+      T_lo = it_tb->second.first;
+      T_hi = it_tb->second.second;
+    }
+
     double xs_sqrtt_e;
     if (evaluate_sqrtt_e_nuclide(
           nuc, energy,
-          sqrtt_e_config::T_min,
-          sqrtt_e_config::T_max,
+          T_lo, T_hi,
           sqrtt_e_config::safety_factor_sqrtte,
           xs_sqrtt_e)) {
       return xs_sqrtt_e;
